@@ -3,6 +3,7 @@ import sqlite3
 import subprocess
 import sys
 import unittest
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -11,10 +12,10 @@ from unittest.mock import patch
 TESTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS_DIR.parent / 'src'))
 
+from db import DATABASE_PATH, open_read_only, read_schema, run_query
 from Lexer import tokenize
 from parser import ParserError, parse_sql
 from sql_ast import ColumnRef, Comparison, SelectItem, SelectQuery, TableRef
-from t2s import DATABASE_PATH, open_read_only, run_query
 
 
 FRANCE_QUERY = "SELECT FirstName FROM Customer WHERE Country = 'France' LIMIT 3"
@@ -118,7 +119,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(run_query(FRANCE_QUERY), [('Camille',), ('Dominique',), ('Marc',)])
 
     def test_refusal_precedes_opening_sqlite(self):
-        with patch('t2s.open_read_only') as connect:
+        with patch('db.open_read_only') as connect:
             with self.assertRaises(ParserError):
                 run_query(DELETE_QUERY)
             connect.assert_not_called()
@@ -137,6 +138,25 @@ class ExecutionTests(unittest.TestCase):
                 self.assertEqual(connection.execute('PRAGMA query_only').fetchone(), (0,))
                 with self.assertRaisesRegex(sqlite3.OperationalError, 'readonly'):
                     connection.execute(DELETE_QUERY)
+
+
+class SchemaTests(unittest.TestCase):
+    def test_reads_the_chinook_schema(self):
+        schema = read_schema(DATABASE_PATH)
+        self.assertEqual(sorted(schema), [
+            'Album', 'Artist', 'Customer', 'Employee', 'Genre', 'Invoice',
+            'InvoiceLine', 'MediaType', 'Playlist', 'PlaylistTrack', 'Track',
+        ])
+        self.assertEqual(schema['Album'], ['AlbumId', 'Title', 'ArtistId'])
+
+    def test_reads_a_small_database_without_internal_tables(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'tiny.sqlite'
+            with closing(sqlite3.connect(path)) as connection:
+                # AUTOINCREMENT makes SQLite create the internal table sqlite_sequence.
+                connection.execute('CREATE TABLE Pet (PetId INTEGER PRIMARY KEY AUTOINCREMENT, Name TEXT)')
+                connection.execute('CREATE TABLE "Order Line" (Quantity INTEGER)')
+            self.assertEqual(read_schema(path), {'Order Line': ['Quantity'], 'Pet': ['PetId', 'Name']})
 
 
 class CLITests(unittest.TestCase):
@@ -206,8 +226,18 @@ class CLITests(unittest.TestCase):
         self.assertEqual(result.stdout, '')
         self.assertEqual(result.stderr.splitlines()[:3], ['Requête refusée avant exécution', DELETE_QUERY, '^'])
 
+    def test_run_refuses_unknown_table(self):
+        for options in ([], ['--pretty']):
+            with self.subTest(options=options):
+                result = self.run_cli('run', 'SELECT Name FROM Tracks', *options)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, '')
+                self.assertIn("Unknown table 'Tracks'. Existing tables: Album, Artist,", result.stderr)
+                self.assertNotIn('SQLite', result.stderr)
+
     def test_run_reports_sqlite_errors(self):
-        result = self.run_cli('run', 'SELECT Name FROM UnknownTable')
+        # The names are valid, so the checker accepts this query, but SQLite refuses it.
+        result = self.run_cli('run', 'SELECT AlbumId FROM Album ORDER BY COUNT(*)')
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
-        self.assertIn('SQLite error: no such table: UnknownTable', result.stderr)
+        self.assertIn('SQLite error: misuse of aggregate', result.stderr)

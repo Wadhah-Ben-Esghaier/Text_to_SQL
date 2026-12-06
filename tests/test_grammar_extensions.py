@@ -9,9 +9,9 @@ TESTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS_DIR.parent / 'src'))
 
 from cli_display import format_ast
+from db import run_query
 from parser import ParserError, parse_sql
 from sql_ast import Aggregate, ColumnRef, SelectQuery
-from t2s import run_query
 
 
 # Copied from the 12 reference queries in docs/atelier-architecture.html.

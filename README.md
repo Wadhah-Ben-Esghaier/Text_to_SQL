@@ -10,11 +10,14 @@ Projet TDLOG. À terme, l’application traduira une question en français en SQ
 | [`src/Lexer.py`](src/Lexer.py) | Produit des jetons typés avec leur ligne et leur colonne. |
 | [`src/parser.py`](src/parser.py) | Analyse les jetons par descente récursive. `parse_sql(sql)` renvoie un `SelectQuery`. |
 | [`src/sql_ast.py`](src/sql_ast.py) | Définit les dataclasses de l’AST pour les colonnes, les tables et les clauses SQL. |
-| [`tests/t2s.py`](tests/t2s.py) | Fournit les commandes de démonstration `parse` et `run` et ouvre Chinook en lecture seule. |
+| [`src/checker.py`](src/checker.py) | Vérifie les tables, colonnes et alias de l'AST à partir du schéma, sans ouvrir la base. |
+| [`src/db.py`](src/db.py) | Ouvre Chinook en lecture seule, exécute les requêtes acceptées par le parser et le vérificateur, et lit le schéma (`read_schema`). |
+| [`tests/t2s.py`](tests/t2s.py) | Fournit les commandes de démonstration `parse` et `run`. |
 | [`tests/cli_display.py`](tests/cli_display.py) | Met en forme l'AST et les résultats de la démonstration. |
 | [`data/Chinook_Sqlite.sqlite`](data/Chinook_Sqlite.sqlite) | Base d’exemple SQLite fournie avec le projet. |
 | [`tests/test_text_to_sql.py`](tests/test_text_to_sql.py) | Tests automatisés du lexer, du parser, de SQLite et de la ligne de commande. |
 | [`tests/test_grammar_extensions.py`](tests/test_grammar_extensions.py) | Les 12 requêtes de l'atelier et les tests de `JOIN`, `AVG` et `SELECT DISTINCT`. |
+| [`tests/test_checker.py`](tests/test_checker.py) | Tests du vérificateur avec un petit schéma écrit à la main. |
 | [Workflow GitHub Actions](.github/workflows/tests.yml) | Lance la suite de tests à chaque push et pull request. |
 | [`docs/tdlog-text-to-sql.html`](docs/tdlog-text-to-sql.html#marche) | Consigne du jalon et exemples de démonstration. |
 
@@ -29,7 +32,7 @@ python t2s.py run "SELECT FirstName FROM Customer ORDER BY CustomerId LIMIT 3"
 ```
 
 - `parse` vérifie la syntaxe selon la grammaire du projet et affiche l'arbre syntaxique (AST). Si le parser rencontre une erreur, il indique la ligne et la colonne du jeton en cause.
-- `run` vérifie d'abord la requête avec le parser, puis l'exécute sur Chinook en lecture seule si elle est acceptée. L'exemple affiche les prénoms des trois premiers clients par identifiant.
+- `run` vérifie d'abord la requête avec le parser, puis ses tables et colonnes avec le vérificateur, et l'exécute sur Chinook en lecture seule si elle est acceptée. L'exemple affiche les prénoms des trois premiers clients par identifiant.
 
 Ajoute `--pretty` à la fin de la commande pour afficher un AST par clause, un tableau de résultats ou un repère sous le jeton en cause. Depuis la racine du dépôt, utilise `python tests/t2s.py` à la place de `python t2s.py`.
 
@@ -61,13 +64,13 @@ L'option `--pretty` met en forme la sortie pour la démonstration. Les erreurs s
 python -m unittest discover -s tests -v
 ```
 
-Cette commande lance 27 tests, dont des cas paramétrés pour les 16 requêtes valides et les 5 invalides du parser initial, ainsi que les 12 références de l'atelier. La suite vérifie aussi la forme d'un AST, les positions du lexer et les deux barrières contre `DELETE`. Le test SQLite envoie le `DELETE` directement à une connexion ouverte sur une copie temporaire de Chinook. GitHub Actions lance la même commande.
+Cette commande lance 38 tests, dont des cas paramétrés pour les 16 requêtes valides et les 5 invalides du parser initial, ainsi que les 12 références de l'atelier. La suite vérifie aussi la forme d'un AST, les positions du lexer et les deux barrières contre `DELETE`. Le test SQLite envoie le `DELETE` directement à une connexion ouverte sur une copie temporaire de Chinook. GitHub Actions lance la même commande.
 
 Pour la présentation, `python -m unittest discover -s tests -q` affiche uniquement le bilan quand les tests passent.
 
 ## Sous-ensemble SQL
 
-Le périmètre minimal du jalon couvre `SELECT … FROM …`, une comparaison facultative dans `WHERE` et une clause facultative `LIMIT`. Le parser accepte aussi une jointure `INNER JOIN` ou `JOIN`, les alias, `COUNT`, `SUM`, `AVG`, `SELECT DISTINCT`, `AND`, `IS [NOT] NULL`, `GROUP BY`, `HAVING` et `ORDER BY`. L’analyse est syntaxique. SQLite se charge de résoudre les noms de tables et de colonnes lors de l’exécution.
+Le périmètre minimal du jalon couvre `SELECT … FROM …`, une comparaison facultative dans `WHERE` et une clause facultative `LIMIT`. Le parser accepte aussi une jointure `INNER JOIN` ou `JOIN`, les alias, `COUNT`, `SUM`, `AVG`, `SELECT DISTINCT`, `AND`, `IS [NOT] NULL`, `GROUP BY`, `HAVING` et `ORDER BY`. Le parser ne vérifie que la syntaxe. Avec `run`, le vérificateur contrôle ensuite les noms de tables, de colonnes et d'alias. Les autres erreurs, comme un agrégat mal placé, sont signalées par SQLite.
 
 ## Partie A de l'atelier : élargir la grammaire
 

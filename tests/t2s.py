@@ -1,7 +1,6 @@
 import argparse
 import sqlite3
 import sys
-from contextlib import closing, contextmanager
 from pathlib import Path
 
 
@@ -9,31 +8,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 
 from cli_display import format_ast, format_results
+from db import query_cursor, run_query
 from parser import ParserError, parse_sql
-
-
-DATABASE_PATH = ROOT / 'data' / 'Chinook_Sqlite.sqlite'
-
-
-@contextmanager
-def open_read_only(database_path: Path):
-    uri = database_path.resolve().as_uri() + '?mode=ro'
-    with closing(sqlite3.connect(uri, uri=True)) as connection:
-        connection.execute('PRAGMA query_only = ON')
-        yield connection
-
-
-@contextmanager
-def query_cursor(sql: str):
-    parse_sql(sql)
-    with open_read_only(DATABASE_PATH) as connection:
-        with closing(connection.execute(sql)) as cursor:
-            yield cursor
-
-
-def run_query(sql: str):
-    with query_cursor(sql) as cursor:
-        return cursor.fetchall()
 
 
 def main() -> int:

@@ -152,6 +152,24 @@ values, and SUM/AVG ignore NULL values. On an empty input, COUNT returns 0 and
 SUM/AVG return NULL. Numeric column checks belong to the semantic checker;
 the parser only checks syntax.
 
+## Semantic checker
+
+check(query, schema) reads the AST and the schema, and returns a list of
+problems (empty when the names are valid). It never opens the database: db.py
+reads the schema and passes it as a dictionary {table: [column, ...]}.
+
+- Unknown tables, unknown columns, unknown prefixes and ambiguous columns are
+  refused before execution. Messages list the existing names, so that the model
+  can later use them to repair its query.
+- Names are compared without case, as in SQLite. Once a table has an alias, only
+  the alias is a valid prefix.
+- SELECT aliases can be used in the other clauses, as in SQLite. A column wins
+  over an alias with the same name, except in ORDER BY.
+- Only declared columns of user tables are accepted: rowid and sqlite_master,
+  which SQLite can read, are refused.
+- Not checked yet: column types and misplaced aggregates, such as ORDER BY
+  COUNT(*) without GROUP BY. SQLite reports misplaced aggregates.
+
 ## Examples and completion criteria
 
 Accepted examples:
