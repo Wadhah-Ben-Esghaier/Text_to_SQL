@@ -1,0 +1,104 @@
+"""Exercise the ask entry point with FakeLLM and the actual Chinook database."""
+
+import io
+import sys
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+
+import t2s
+from fake_llm import FakeLLM
+from llm import LLMError
+
+
+SQL = "SELECT FirstName FROM Customer WHERE Country = 'France' ORDER BY CustomerId LIMIT 3"
+
+
+class AskCLITests(unittest.TestCase):
+    def call_cli(self, answer, *options, question='Which customers live in France?'):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        llm = FakeLLM(answer)
+        with patch('t2s.OllamaClient', return_value=llm) as factory:
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = t2s.main(['ask', question, *options])
+        return code, stdout.getvalue(), stderr.getvalue(), llm, factory
+
+    def test_ask_prints_sql_and_real_rows(self):
+        code, stdout, stderr, llm, _ = self.call_cli(SQL)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stdout.splitlines(),
+                         ['SQL proposé :', SQL, 'Camille', 'Dominique', 'Marc'])
+        self.assertEqual(stderr, '')
+        self.assertEqual(len(llm.calls), 1)
+        self.assertIn('Customer(CustomerId, FirstName, LastName', llm.calls[0][1])
+
+    def test_ask_pretty_prints_headers(self):
+        code, stdout, stderr, _, _ = self.call_cli(SQL, '--pretty')
+        self.assertEqual(code, 0, stderr)
+        self.assertIn('Résultat Chinook (3 lignes)\nFirstName', stdout)
+        self.assertIn('Camille', stdout)
+
+    def test_ask_keeps_headers_when_no_rows_match(self):
+        code, stdout, stderr, _, _ = self.call_cli(
+            'SELECT FirstName AS name FROM Customer LIMIT 0', '--pretty')
+        self.assertEqual(code, 0, stderr)
+        self.assertIn('Résultat Chinook (0 ligne)\nname', stdout)
+
+    def test_refusal_shows_sql_and_never_calls_executor(self):
+        for sql in ['DELETE FROM Customer', 'SELECT Name FROM Tracks']:
+            with self.subTest(sql=sql):
+                with patch('t2s.run_query_with_columns') as execute:
+                    code, stdout, stderr, _, _ = self.call_cli(sql)
+                self.assertEqual(code, 1)
+                self.assertIn(sql, stdout)
+                self.assertIn('Refused:', stderr)
+                execute.assert_not_called()
+
+    def test_pretty_error_points_to_sql_not_the_question(self):
+        sql = 'SELECT\nFROM Customer'
+        code, stdout, stderr, _, _ = self.call_cli(sql, '--pretty', question='Names?')
+        self.assertEqual(code, 1)
+        self.assertIn(sql, stdout)
+        self.assertEqual(stderr.splitlines()[:3],
+                         ['Requête refusée avant exécution', 'FROM Customer', '^'])
+        self.assertIn('line 2, column 1', stderr)
+
+    def test_model_and_timeout_options_are_forwarded(self):
+        code, _, stderr, _, factory = self.call_cli(
+            SQL, '--model', 'chosen-model', '--timeout', '45')
+        self.assertEqual(code, 0, stderr)
+        factory.assert_called_once_with(model='chosen-model', timeout=45.0)
+
+    def test_unavailable_ollama_has_a_clear_error_without_traceback(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch('t2s.OllamaClient') as factory:
+            factory.return_value.to_sql.side_effect = LLMError('Open Ollama')
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = t2s.main(['ask', 'Count customers'])
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout.getvalue(), '')
+        self.assertIn('Ollama error: Open Ollama', stderr.getvalue())
+        self.assertNotIn('Traceback', stderr.getvalue())
+
+    def test_empty_question_is_refused_before_schema_or_model_access(self):
+        with patch('t2s.read_schema') as schema:
+            code, _, stderr, llm, factory = self.call_cli(SQL, question=' ')
+        self.assertEqual(code, 1)
+        self.assertIn('question must not be empty', stderr)
+        schema.assert_not_called()
+        factory.assert_not_called()
+        self.assertEqual(llm.calls, [])
+
+    def test_sqlite_error_preserves_generated_sql(self):
+        sql = 'SELECT AlbumId FROM Album ORDER BY COUNT(*)'
+        code, stdout, stderr, _, _ = self.call_cli(sql)
+        self.assertEqual(code, 1)
+        self.assertIn(sql, stdout)
+        self.assertIn('SQLite error: misuse of aggregate', stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -48,3 +48,10 @@ def read_schema(database_path: Path) -> dict[str, list[str]]:
             columns = connection.execute('SELECT name FROM pragma_table_info(?) ORDER BY cid', (table,))
             schema[table] = [name for (name,) in columns]
         return schema
+
+
+def run_query_with_columns(sql: str) -> tuple[list[str], list[tuple]]:
+    """Return column labels and rows through the same guarded read-only path."""
+    with query_cursor(sql) as cursor:
+        columns = [column[0] for column in cursor.description]
+        return columns, cursor.fetchall()
