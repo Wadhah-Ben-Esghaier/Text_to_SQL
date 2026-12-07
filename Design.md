@@ -192,3 +192,71 @@ the 12 references uses it), and the original test suite still passes.
 
 Run: `python -m unittest discover -s tests -v`.
 
+
+## Part B: model integration and application flow
+
+### Flow and contracts
+
+1. The CLI reads a question (`str`) and calls `db.read_schema`.
+2. The schema is a `dict[str, list[str]]`; `pipeline.format_schema` renders it as text.
+3. `LLMClient.to_sql(question: str, schema: str) -> str` returns an untrusted candidate.
+4. `pipeline.ask` normalizes whitespace and an optional complete Markdown fence,
+   not SQL syntax. An optional `on_sql` callback displays this candidate before validation.
+5. The existing `parse_sql` builds a `SelectQuery`; `checker.check` checks its names.
+6. Only a valid candidate reaches the injected executor, whose contract is
+   `str -> tuple[list[str], list[tuple]]` (column labels, rows).
+7. `AskResult` contains the SQL, column labels and rows for the presentation layer.
+
+The production executor is `db.run_query_with_columns`. It keeps the guarded
+`query_cursor` path used by `run`, including both read-only protections. This
+deliberately repeats validation at the database boundary: callers of `run` must
+remain protected even when they do not go through the model pipeline.
+The CLI reads schema metadata before generation; "a refused query never reaches
+the executor" does not mean that no metadata connection was opened.
+
+### Modules and dependencies
+
+- `llm.py`: a Protocol and an exception; no I/O.
+- `ollama_client.py`: the HTTP adapter and prompt; depends on `llm.py`.
+- `pipeline.py`: depends on the LLM contract, parser and checker. It receives
+  schema data and an executor, and opens no file or connection itself.
+- `db.py`: schema access and guarded SQLite execution.
+- `tests/t2s.py`: existing entry point, now composing the client, database and
+  pipeline. `main(argv)` supports direct CLI tests while retaining script usage.
+- `tests/fake_llm.py`: implements the same `to_sql` method and records calls.
+
+### Decisions
+
+**Inject the model and execution.**
+Chosen: a small LLM Protocol, schema dictionary and execution callable.
+Rejected: HTTP calls in the parser or database access inside the pipeline.
+Reason: pipeline tests must run without Ollama or a database file.
+
+**Keep the database guard.**
+Chosen: reuse the existing guarded execution path.
+Rejected: a new unguarded SQL execution shortcut for `ask`.
+Reason: both entry points retain C and D's protections; their duplication is
+small and explicit for this milestone.
+
+**Treat model output as untrusted text.**
+Chosen: remove only one complete Markdown fence and validate all remaining text.
+Rejected: searching for the first SELECT or discarding text after a semicolon.
+Reason: extraction must not silently hide multiple statements or model prose.
+
+**Keep model calls outside the CI.**
+Chosen: FakeLLM for the pipeline and CLI, simulated HTTP for the Ollama adapter,
+and an opt-in real-model test controlled by `T2S_TEST_OLLAMA=1`.
+Rejected: installing or contacting Ollama during normal CI runs.
+Reason: correctness tests remain fast and deterministic. A live model run is a
+separate integration check, not evidence that all natural-language answers are correct.
+
+### Validation scope and remaining work
+
+Part B tests cover successful results (including empty results with headers),
+syntax/name refusals before execution, DELETE and multiple statements,
+the generated SQL preview, schema transmission, model failure, timeouts,
+HTTP errors and malformed responses. Existing A/C/D tests remain unchanged.
+
+The real-model smoke test must still be run on a machine with Ollama.
+Automatic repair, the 12-question model benchmark, a web UI, the session 8 lexer
+edge-case fixes and Hypothesis properties remain separate work.
