@@ -1,0 +1,5 @@
+# Test tools only: the application itself uses the standard library.
+# Install with: python -m pip install -r requirements-dev.txt
+pytest>=8
+pytest-cov>=5
+hypothesis>=6.100
