@@ -94,13 +94,46 @@ class AskCLITests(unittest.TestCase):
         self.assertEqual(llm.calls, [])
 
     def test_sqlite_error_preserves_generated_sql(self):
-        # The guard now refuses misplaced aggregates: the database failure is simulated.
         error = sqlite3.OperationalError('database is locked')
         with patch('t2s.run_query_with_columns', side_effect=error):
             code, stdout, stderr, llm, _ = self.call_cli(SQL)
         self.assertEqual(code, 1)
         self.assertIn(SQL, stdout)
         self.assertIn('SQLite error: database is locked', stderr)
+        self.assertEqual(len(llm.calls), 1)  # a database error is not sent back to the model
+
+    def test_refused_query_is_repaired_at_the_second_attempt(self):
+        code, stdout, stderr, llm, _ = self.call_cli(['SELECT Name FROM Tracks', SQL])
+        self.assertEqual(code, 0, stderr)
+        lines = stdout.splitlines()
+        self.assertEqual(lines[:2], ['SQL proposé :', 'SELECT Name FROM Tracks'])
+        self.assertTrue(lines[2].startswith("Refusé, renvoyé au modèle : Unknown table 'Tracks'"))
+        self.assertEqual(lines[3:], ['SQL proposé :', SQL, 'Camille', 'Dominique', 'Marc'])
+        self.assertEqual(len(llm.calls), 2)
+        self.assertIn("Unknown table 'Tracks'", llm.calls[1][0])
+
+    def test_attempts_option_bounds_the_model_calls(self):
+        for options, calls in (([], 2), (['--attempts', '1'], 1), (['--attempts', '3'], 3)):
+            with self.subTest(options=options):
+                with patch('t2s.run_query_with_columns') as execute:
+                    code, _, stderr, llm, _ = self.call_cli('SELECT Name FROM Tracks', *options)
+                self.assertEqual(code, 1)
+                self.assertIn("Refused: Unknown table 'Tracks'", stderr)
+                self.assertEqual(len(llm.calls), calls)
+                execute.assert_not_called()
+
+    def test_attempts_below_one_is_refused_before_model_access(self):
+        code, _, stderr, llm, factory = self.call_cli(SQL, '--attempts', '0')
+        self.assertEqual(code, 1)
+        self.assertIn('--attempts must be at least 1', stderr)
+        factory.assert_not_called()
+
+    def test_pretty_lexical_error_points_to_the_character(self):
+        sql = 'SELECT Name FROM Genre LIMIT ²'
+        code, _, stderr, _, _ = self.call_cli(sql, '--pretty', '--attempts', '1')
+        self.assertEqual(code, 1)
+        self.assertEqual(stderr.splitlines()[:3],
+                         ['Requête refusée avant exécution', sql, ' ' * 29 + '^'])
 
 
 if __name__ == '__main__':
