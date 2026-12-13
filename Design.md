@@ -96,7 +96,7 @@ order_expression =
 
 
 limit_clause =
-    "LIMIT", unsigned_integer ;
+    "LIMIT", unsigned_integer ;   (* at most 2**63 - 1 *)
 
 
 #Types de valeurs
@@ -115,7 +115,7 @@ unsigned_integer =
 string =
     "'", { string_char | "''" }, "'" ;
 
-string_char = ? any character except a single quote ? ;
+string_char = ? any character except a single quote and NUL ? ;
 
 
 #Elements lexicaux:
@@ -125,12 +125,36 @@ identifier =
 digit = "0" | "1" | "2" | "3" | "4"
       | "5" | "6" | "7" | "8" | "9" ;
 
-letter = ? a Unicode letter, as recognized by str.isalpha(), or underscore ? ;
+letter = ? an ASCII letter, a-z or A-Z ? ;
+
+separator = " " | TAB | LF | CR | FF ;   (* not VT (\x0b) *)
 ```
 
 Identifiers cannot be keywords. LEFT, RIGHT, FULL, OUTER, CROSS and NATURAL are
 reserved even though these joins are unsupported: they must not become table
 aliases followed by a bare JOIN.
+
+## Lexical decisions (session 8 edge cases)
+
+The guard is only worth something if it reads the text exactly as SQLite does.
+Session 8's edge cases and hypothesis showed four places where it did not.
+
+**ASCII outside strings.**
+Chosen: digits are 0-9, letters a-z and A-Z, separators are space, tab, LF, CR
+and FF; any other character outside a string is a LexerError with its position.
+Rejected: str.isdigit(), str.isalnum() and str.isspace().
+Reason: '²' and '٣' are digits for Python but names for SQLite; 'lımıt'.upper()
+and 'ſELECT'.upper() give keywords; '\x0b' is a space for Python but an
+unrecognized token for SQLite. Chinook only has ASCII names. String literals
+keep every character ('Chloé'), except NUL, which Python's sqlite3 refuses.
+
+**Every lexical error has a position.**
+LexerError (a ValueError, so existing callers are unchanged) carries line and
+column, like ParserError; the CLI places its caret under either one.
+
+**LIMIT is bounded.**
+LIMIT accepts 0 to 2**63 - 1 (parser.MAX_LIMIT): SQLite stores it in a signed
+64-bit integer and answers "datatype mismatch" at 2**63, the value hypothesis found.
 
 ## AST and implementation decisions
 
@@ -167,8 +191,18 @@ reads the schema and passes it as a dictionary {table: [column, ...]}.
   over an alias with the same name, except in ORDER BY.
 - Only declared columns of user tables are accepted: rowid and sqlite_master,
   which SQLite can read, are refused.
-- Not checked yet: column types and misplaced aggregates, such as ORDER BY
-  COUNT(*) without GROUP BY. SQLite reports misplaced aggregates.
+- Misplaced aggregates are refused before execution, once all names are valid,
+  with a message that says what to change (the repair loop sends it to the model):
+  - HAVING requires GROUP BY. SQLite accepts HAVING on an aggregate query
+    without GROUP BY only since 3.39: the stricter rule does not depend on
+    the SQLite version.
+  - An aggregate in ORDER BY requires GROUP BY or an aggregate in SELECT;
+    otherwise SQLite says "misuse of aggregate".
+  - The alias of an aggregate (SELECT COUNT(*) AS n) cannot be used in WHERE,
+    in GROUP BY, or inside another aggregate (SUM(n)). A real column with the
+    same name wins over the alias, as in SQLite, and is accepted.
+- Not checked: column types. WHERE CustomerId = '1' is accepted; SQLite
+  converts the value. This is a question of answer quality, not of safety.
 
 ## Examples and completion criteria
 
@@ -190,7 +224,7 @@ docs/atelier-architecture.html are parsed and execute on Chinook, the new AST
 information is preserved and displayed, DISTINCT has its own checks (none of
 the 12 references uses it), and the original test suite still passes.
 
-Run: `python -m unittest discover -s tests -v`.
+Run: `python -m pytest -q` (see the testing strategy below).
 
 
 ## Part B: model integration and application flow
@@ -221,6 +255,8 @@ the executor" does not mean that no metadata connection was opened.
 - `pipeline.py`: depends on the LLM contract, parser and checker. It receives
   schema data and an executor, and opens no file or connection itself.
 - `db.py`: schema access and guarded SQLite execution.
+- `render.py`: AST -> SQL text, without exponent in numbers; used by the
+  round-trip and differential properties.
 - `tests/t2s.py`: existing entry point, now composing the client, database and
   pipeline. `main(argv)` supports direct CLI tests while retaining script usage.
 - `tests/fake_llm.py`: implements the same `to_sql` method and records calls.
@@ -250,13 +286,146 @@ Rejected: installing or contacting Ollama during normal CI runs.
 Reason: correctness tests remain fast and deterministic. A live model run is a
 separate integration check, not evidence that all natural-language answers are correct.
 
+### Repair loop
+
+`ask(question, llm, schema, run, attempts=1, on_refused=None)`: when the lexer,
+the parser or the checker refuses a candidate and attempts remain, the model is
+called again. The CLI uses `--attempts 2` by default: one repair.
+
+**Where the refusal goes.**
+Chosen: `pipeline.repair_question(question, sql, error)` builds the next
+question: the original question, the refused SQL and the reason. The contract
+`LLMClient.to_sql(question, schema)` does not change.
+Rejected: a third `feedback` parameter on `to_sql`.
+Reason: OllamaClient, FakeLLM and every test keep the same contract; the prompt
+already places the question after the rules and the schema. Each repair starts
+from the original question, not from the previous repair, so the prompt does
+not grow with the number of attempts.
+
+**What is repaired, and when to stop.**
+- Repaired: LexerError, ParserError, CheckError. Their messages give a position
+  or the existing names, on purpose.
+- Not repaired: LLMError (the model is unavailable: asking again does not help)
+  and database errors (the guard accepted the query; an error there is a bug of
+  the guard or of the database, not something the model can fix).
+- After `attempts` model calls, the last refusal is raised. The executor is
+  never called with a refused candidate. `on_sql` shows every candidate and
+  `on_refused(sql, error)` each refusal that is sent back.
+
 ### Validation scope and remaining work
 
 Part B tests cover successful results (including empty results with headers),
 syntax/name refusals before execution, DELETE and multiple statements,
 the generated SQL preview, schema transmission, model failure, timeouts,
-HTTP errors and malformed responses. Existing A/C/D tests remain unchanged.
+HTTP errors and malformed responses. The repair loop is tested with a FakeLLM
+that returns a list of answers.
 
 The real-model smoke test must still be run on a machine with Ollama.
-Automatic repair, the 12-question model benchmark, a web UI, the session 8 lexer
-edge-case fixes and Hypothesis properties remain separate work.
+The 12-question model benchmark, a web UI and OR in the grammar remain
+separate work.
+
+
+## Testing strategy
+
+<!-- Session 8 deliverable, updated after the work for 14 December (bricks A-D).
+     The Owner and Who columns are left for the team to fill in. -->
+
+### 1. What must never break
+
+- A query refused by the lexer, the parser or the checker never reaches the
+  executor (no DELETE, no second statement), even after a repair.
+- Execution is read-only, twice: `mode=ro` and `PRAGMA query_only`.
+- What the guard accepts, SQLite reads the same way and executes
+  (ASCII outside strings, LIMIT at most 2**63 - 1, no NUL, aggregates in place).
+- Every refusal says why, with a position or the existing names: the repair
+  loop sends it to the model.
+- The repair loop stops after `attempts` model calls.
+
+### 2. What we test, at which level
+
+| Part of the code               | Level        | Real or fake dependency                     | Owner |
+|--------------------------------|--------------|---------------------------------------------|-------|
+| Lexer, parser, sql_ast, render | unit         | none (pure functions)                       |       |
+| checker.check                  | unit         | schema written as a dict                    |       |
+| pipeline.ask, repair loop      | unit         | FakeLLM (one answer or a list), Mock executor |     |
+| ollama_client                  | unit         | `urlopen` patched (simulated HTTP)          |       |
+| db.py                          | integration  | Chinook, or a tiny database in a temp dir   |       |
+| t2s.main(argv)                 | integration  | FakeLLM, real Chinook, called in-process    |       |
+| guard vs SQLite                | property     | real Chinook, read-only                     |       |
+| real model                     | smoke test   | Ollama, only with `T2S_TEST_OLLAMA=1`       |       |
+
+### 3. How we choose the cases
+
+- Nominal: the 12 reference queries; one question per CLI command; a model
+  that answers right at the first attempt, and at the second.
+- Edge cases (tests/test_edges.py): empty query; Unicode digits and keywords
+  (², ٣, lımıt, ſELECT); vertical tab; LIMIT 2**63 - 1 and 2**63; NUL in a
+  string; rowid and sqlite_master; glued tokens; Markdown fences; empty result
+  with headers; misplaced aggregates and aliases of aggregates.
+- Errors: ParserError and LexerError with line and column; CheckError with the
+  existing names or what to change; LLMError for every Ollama failure; the last
+  refusal after the last attempt.
+
+### 4. How we know the expected answer (oracles)
+
+- Hand-written ASTs and messages; AVG against sum/len, DISTINCT against a set.
+- SQLite is the oracle of the guard (differential property P2); `SELECT
+  COUNT(*) FROM Customer` for the live test; a hand-written query for the
+  benchmark (5 French customers, not 0).
+- Properties (tests/test_properties.py, 300 examples each):
+  P1 `parse_sql(render(q)) == q`; P2 guard accepts => SQLite executes (single
+  table, join on a real foreign key, any LIMIT); P3 every refusal has a position.
+
+### 5. Fakes and test data
+
+- Model: tests/fake_llm.py. `FakeLLM("...")` repeats one answer (a model that
+  repeats its mistake); `FakeLLM([...])` returns the answers in order and fails
+  if it is called once too often. `calls` records each (question, schema).
+- HTTP: `unittest.mock.patch('ollama_client.urlopen')`. Execution: `Mock`.
+  Database failure: an executor that raises `sqlite3.OperationalError`.
+- Database: a three-row SQLite file in a temporary directory, or Chinook
+  (1 MB), which stays the only data file. Schemas for the checker are dicts.
+
+### 6. Tools and conventions
+
+- pytest (reads our unittest tests unchanged), pytest-cov and hypothesis, in
+  requirements-dev.txt. Tests in tests/, one file per module, names that say
+  the behaviour.
+- Coverage: `python -m pytest --cov=src --cov-branch`. Today 99 % of branches
+  in src/ (Lexer.py 100 %). Target: at least 95 %, and 98 % for Lexer.py.
+  test_ollama_live.py is skipped on purpose.
+
+### 7. Workflow
+
+- The CI runs `python -m pytest -q --cov=src --cov-branch` on every push and
+  pull request. (To do on GitHub: branch protection, so that a red CI blocks
+  the merge.)
+- Every bug fixed comes with a regression test, written first: a known gap is
+  committed as `xfail(strict=True)`; the fix turns it into XPASS(strict), and
+  the marker is removed. Every counterexample found by hypothesis becomes a
+  written test in tests/test_edges.py.
+- New checker rule or grammar extension: decision in this file, then the test,
+  then the code (TDD).
+
+### 8. What we do not test, and why
+
+- Whether the model understands the question: that is a measure (the
+  12-question benchmark, run by hand, dated, results committed), not a test:
+  a test must be deterministic.
+- Column types (`CustomerId = '1'`): SQLite converts; it is a question of
+  answer quality, not of safety.
+- The real Ollama server in the CI: opt-in smoke test only, run by hand before
+  a pull request that changes the prompt or the client.
+
+### 9. First tests to write (by 14 December): done
+
+| Test                                                | File                     | Who |
+|-----------------------------------------------------|--------------------------|-----|
+| lexer edge cases, LIMIT bound, NUL (xfail, then fix) | tests/test_edges.py      |     |
+| round trip; guard accepts => SQLite runs; positions  | tests/test_properties.py |     |
+| misplaced aggregates refused, with the message      | tests/test_checker.py    |     |
+| repair: corrected at attempt 2; stops after 2 calls  | tests/test_pipeline.py   |     |
+| repair and `--attempts` in the CLI                  | tests/test_ask_cli.py    |     |
+
+Next, test first: OR (AND binds tighter than OR), the web page (framework test
+client and FakeLLM), the 12-question benchmark (a script outside tests/).
