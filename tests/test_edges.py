@@ -13,18 +13,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from checker import check
 from db import DATABASE_PATH, read_schema, run_query
-from Lexer import tokenize
-from parser import ParserError, parse_sql
+from Lexer import LexerError, tokenize
+from parser import MAX_LIMIT, ParserError, parse_sql
 
 
-MAX_LIMIT = 2**63 - 1  # the largest integer SQLite can store
 SCHEMA = {"Album": ["AlbumId", "Title", "ArtistId"], "Artist": ["ArtistId", "Name"]}
 
 
 def refusal_position(sql):
     """Return (line, column) of the refusal; fails if the query is accepted."""
-    # A lexical error is a ValueError; it must carry line and column like a ParserError.
-    with pytest.raises((ParserError, ValueError)) as caught:
+    with pytest.raises((ParserError, LexerError)) as caught:
         parse_sql(sql)
     return caught.value.line, caught.value.column
 
@@ -73,21 +71,18 @@ def test_sqlite_separators_are_accepted(separator):
     assert parse_sql(f"SELECT{separator}Name FROM Genre").select_items[0].expression.name == "Name"
 
 
-# ---- known gaps in the lexer: the guard accepts what SQLite reads differently ----
+# ---- the lexer reads ASCII only outside strings (fixed: no longer xfail) ----
 
-@pytest.mark.xfail(strict=True, reason="int('²') raises a ValueError without position")
 def test_unicode_digit_gives_a_positioned_error():
     # '²'.isdigit() is True but int('²') fails: it used to be a ValueError without position.
     assert refusal_position("SELECT Name FROM Genre LIMIT ²") == (1, 30)
 
 
-@pytest.mark.xfail(strict=True, reason="'٣'.isdigit(): read as LIMIT 3, SQLite reads a column name")
 def test_arabic_indic_digit_is_not_a_limit():
     # int('٣') == 3, but SQLite reads ٣ as a column name.
     assert refusal_position("SELECT Name FROM Genre LIMIT ٣") == (1, 30)
 
 
-@pytest.mark.xfail(strict=True, reason="'ı'.upper() == 'I' and 'ſ'.upper() == 'S': read as keywords")
 @pytest.mark.parametrize("sql, column", [
     ("SELECT Name FROM Genre lımıt 3", 25),   # 'ı'.upper() == 'I'
     ("ſELECT Name FROM Genre", 1),            # 'ſ'.upper() == 'S'
@@ -96,21 +91,18 @@ def test_keywords_are_ascii_only(sql, column):
     assert refusal_position(sql) == (1, column)
 
 
-@pytest.mark.xfail(strict=True, reason="'\\x0b'.isspace(): SQLite says unrecognized token")
 def test_vertical_tab_is_not_a_separator():
     # '\x0b'.isspace() is True, but SQLite says "unrecognized token".
     assert refusal_position("SELECT\x0bName FROM Genre") == (1, 7)
 
 
-@pytest.mark.xfail(strict=True, reason="no bound on LIMIT: SQLite stops at 2**63 - 1 (found by hypothesis)")
 def test_limit_beyond_sqlite_int64_is_refused():
     # Found by hypothesis: 2**63 is the smallest n that SQLite cannot store.
-    with pytest.raises(ParserError) as caught:
+    with pytest.raises(ParserError, match="at most 9223372036854775807") as caught:
         parse_sql(f"SELECT Name FROM Genre LIMIT {2**63}")
     assert (caught.value.line, caught.value.column) == (1, 30)
 
 
-@pytest.mark.xfail(strict=True, reason="Python's sqlite3 refuses a query containing NUL")
 def test_nul_character_in_a_string_is_refused():
     # Python's sqlite3 refuses any query that contains this character.
     assert refusal_position("SELECT Name FROM Genre WHERE Name = 'a\x00b'") == (1, 39)
