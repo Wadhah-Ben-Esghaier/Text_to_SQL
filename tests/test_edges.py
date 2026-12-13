@@ -104,6 +104,7 @@ def test_limit_beyond_sqlite_int64_is_refused():
 
 
 def test_nul_character_in_a_string_is_refused():
+    # Found while writing the guard property (P2 finds it once its strings include NUL):
     # Python's sqlite3 refuses any query that contains this character.
     assert refusal_position("SELECT Name FROM Genre WHERE Name = 'a\x00b'") == (1, 39)
 
