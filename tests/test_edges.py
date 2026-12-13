@@ -1,7 +1,7 @@
 # tests/test_edges.py: edge cases of the whole guard (lexer, parser, checker) found in session 8.
 # Rule: what the guard accepts, SQLite must read the same way and execute.
-# Passing tests pin a behaviour we want; xfail(strict=True) tests are known gaps:
-# when the fix lands they pass, pytest reports XPASS(strict) as a failure, and we remove the marker.
+# Each test was first committed as xfail(strict=True) (known gap), then the fix made it
+# pass (XPASS(strict)) and the marker was removed: they are now regression tests.
 # Counterexamples found later by hypothesis (tests/test_properties.py) are added here.
 
 import sys
@@ -108,14 +108,12 @@ def test_nul_character_in_a_string_is_refused():
     assert refusal_position("SELECT Name FROM Genre WHERE Name = 'a\x00b'") == (1, 39)
 
 
-# ---- known gaps in the checker: listed as "not checked yet" in Design.md ----
+# ---- the checker refuses misplaced aggregates (fixed: no longer xfail) ----
 
-@pytest.mark.xfail(strict=True, reason="aggregate in ORDER BY without GROUP BY: SQLite says misuse of aggregate")
 def test_aggregate_in_order_by_without_group_by_is_refused():
     assert check(parse_sql("SELECT AlbumId FROM Album ORDER BY COUNT(*)"), SCHEMA) != []
 
 
-@pytest.mark.xfail(strict=True, reason="HAVING without GROUP BY: SQLite says non-aggregate query")
 def test_having_without_group_by_is_refused():
     assert check(parse_sql("SELECT AlbumId FROM Album HAVING COUNT(*) = 0"), SCHEMA) != []
 

@@ -1,6 +1,7 @@
 """Exercise the ask entry point with FakeLLM and the actual Chinook database."""
 
 import io
+import sqlite3
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -93,11 +94,13 @@ class AskCLITests(unittest.TestCase):
         self.assertEqual(llm.calls, [])
 
     def test_sqlite_error_preserves_generated_sql(self):
-        sql = 'SELECT AlbumId FROM Album ORDER BY COUNT(*)'
-        code, stdout, stderr, _, _ = self.call_cli(sql)
+        # The guard now refuses misplaced aggregates: the database failure is simulated.
+        error = sqlite3.OperationalError('database is locked')
+        with patch('t2s.run_query_with_columns', side_effect=error):
+            code, stdout, stderr, llm, _ = self.call_cli(SQL)
         self.assertEqual(code, 1)
-        self.assertIn(sql, stdout)
-        self.assertIn('SQLite error: misuse of aggregate', stderr)
+        self.assertIn(SQL, stdout)
+        self.assertIn('SQLite error: database is locked', stderr)
 
 
 if __name__ == '__main__':
