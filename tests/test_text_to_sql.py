@@ -1,9 +1,9 @@
+import io
 import shutil
 import sqlite3
-import subprocess
 import sys
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -14,6 +14,7 @@ sys.path.insert(0, str(TESTS_DIR.parent / 'src'))
 
 from db import DATABASE_PATH, open_read_only, read_schema, run_query
 from Lexer import tokenize
+import t2s
 from parser import ParserError, parse_sql
 from sql_ast import ColumnRef, Comparison, SelectItem, SelectQuery, TableRef
 
@@ -159,14 +160,18 @@ class SchemaTests(unittest.TestCase):
             self.assertEqual(read_schema(path), {'Order Line': ['Quantity'], 'Pet': ['PetId', 'Name']})
 
 
+class CLIResult:
+    def __init__(self, returncode, stdout, stderr):
+        self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
+
+
 class CLITests(unittest.TestCase):
     def run_cli(self, command, sql, *options):
-        return subprocess.run(
-            [sys.executable, '-X', 'utf8', str(TESTS_DIR / 't2s.py'), command, sql, *options],
-            cwd=TESTS_DIR,
-            capture_output=True,
-            encoding='utf-8',
-        )
+        # main(argv) is called directly: no subprocess, and coverage sees t2s.py.
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = t2s.main([command, sql, *options])
+        return CLIResult(code, stdout.getvalue(), stderr.getvalue())
 
     def test_parse_prints_ast(self):
         sql = 'SELECT FirstName, LastName FROM Customer LIMIT 5'
@@ -236,8 +241,19 @@ class CLITests(unittest.TestCase):
                 self.assertNotIn('SQLite', result.stderr)
 
     def test_run_reports_sqlite_errors(self):
-        # The names are valid, so the checker accepts this query, but SQLite refuses it.
+        # The guard accepts this query; the database itself fails (here: simulated).
+        # A query that SQLite refuses would be a gap in the guard, not a fixture.
+        error = sqlite3.OperationalError('database is locked')
+        for options, label in (([], 'SQLite error'), (['--pretty'], 'Erreur SQLite')):
+            with self.subTest(options=options):
+                with patch('t2s.run_query', side_effect=error), patch('t2s.query_cursor', side_effect=error):
+                    result = self.run_cli('run', 'SELECT AlbumId FROM Album', *options)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, '')
+                self.assertIn(f'{label}: database is locked', result.stderr)
+
+    def test_misplaced_aggregate_is_refused_before_sqlite(self):
         result = self.run_cli('run', 'SELECT AlbumId FROM Album ORDER BY COUNT(*)')
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stdout, '')
-        self.assertIn('SQLite error: misuse of aggregate', result.stderr)
+        self.assertIn('Refused: ORDER BY COUNT(*) needs a GROUP BY clause', result.stderr)
+        self.assertNotIn('SQLite', result.stderr)

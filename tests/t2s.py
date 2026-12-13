@@ -9,6 +9,7 @@ sys.path.insert(0, str(ROOT / 'src'))
 
 from cli_display import format_ast, format_results
 from db import DATABASE_PATH, query_cursor, read_schema, run_query, run_query_with_columns
+from Lexer import LexerError
 from llm import LLMError
 from ollama_client import OllamaClient
 from pipeline import ask
@@ -22,6 +23,8 @@ def main(argv: list[str] | None = None) -> int:
     cli.add_argument('--pretty', action='store_true', help='format output for a live demonstration')
     cli.add_argument('--model', default='qwen2.5:0.5b', help='Ollama model used by ask')
     cli.add_argument('--timeout', type=float, default=120.0, help='Ollama timeout in seconds')
+    cli.add_argument('--attempts', type=int, default=2,
+                     help='model calls for ask: a refused query is sent back once by default')
     args = cli.parse_args(argv)
     source_sql = args.sql
 
@@ -31,14 +34,20 @@ def main(argv: list[str] | None = None) -> int:
         print('SQL proposé :', flush=True)
         print(sql, flush=True)
 
+    def show_refusal(sql: str, error: Exception) -> None:
+        print(f'Refusé, renvoyé au modèle : {error}', flush=True)
+
     try:
         if args.command == 'ask':
             if not args.sql.strip():
                 raise ValueError('The question must not be empty.')
+            if args.attempts < 1:
+                raise ValueError('--attempts must be at least 1.')
             llm = OllamaClient(model=args.model, timeout=args.timeout)
             result = ask(
                 args.sql, llm, read_schema(DATABASE_PATH),
                 run=run_query_with_columns, on_sql=show_sql,
+                attempts=args.attempts, on_refused=show_refusal,
             )
             if args.pretty:
                 print(format_results(result.columns, result.rows))
@@ -63,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 label = 'Erreur de syntaxe' if isinstance(error, ParserError) else 'Erreur lexicale'
             print(label, file=sys.stderr)
-            if isinstance(error, ParserError):
+            if isinstance(error, (ParserError, LexerError)):
                 source_line = source_sql.split('\n')[error.line - 1].rstrip('\r')
                 prefix = source_line[:error.column - 1].expandtabs(4)
                 print(source_line.expandtabs(4), file=sys.stderr)

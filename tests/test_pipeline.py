@@ -131,6 +131,92 @@ class PipelineTests(unittest.TestCase):
         run.assert_called_once()
 
 
+class RepairTests(unittest.TestCase):
+    """Repair loop: the refusal is sent back to the model, at most `attempts` calls."""
+
+    def test_model_that_corrects_itself_at_the_second_attempt_gives_the_rows(self):
+        llm = FakeLLM(['SELECT Name FROM Tracks', SQL])
+        run = Mock(return_value=(['FirstName'], [('Ada',)]))
+        refused = []
+        result = ask(QUESTION, llm, SCHEMA, run, attempts=2,
+                     on_refused=lambda sql, error: refused.append((sql, str(error))))
+        self.assertEqual((result.sql, result.rows), (SQL, [('Ada',)]))
+        run.assert_called_once_with(SQL)
+        self.assertEqual(len(llm.calls), 2)
+        self.assertEqual(llm.calls[0][0], QUESTION)
+        second_question = llm.calls[1][0]
+        self.assertTrue(second_question.startswith(QUESTION))
+        self.assertIn('SELECT Name FROM Tracks', second_question)
+        self.assertIn("Unknown table 'Tracks'. Existing tables: Customer.", second_question)
+        self.assertEqual(llm.calls[1][1], llm.calls[0][1])  # same schema
+        self.assertEqual(refused, [('SELECT Name FROM Tracks',
+                                    "Unknown table 'Tracks'. Existing tables: Customer.")])
+
+    def test_model_that_repeats_the_same_error_stops_after_two_calls(self):
+        llm = FakeLLM('SELECT Name FROM Tracks')          # always the same refused query
+        run = Mock()
+        with self.assertRaisesRegex(CheckError, "Unknown table 'Tracks'"):
+            ask(QUESTION, llm, SCHEMA, run, attempts=2)
+        self.assertEqual(len(llm.calls), 2)
+        self.assertIn("Unknown table 'Tracks'", llm.calls[1][0])
+        run.assert_not_called()
+
+    def test_every_kind_of_refusal_is_sent_back(self):
+        cases = [
+            ('DELETE FROM Customer', 'The keyword SELECT was expected'),           # parser
+            ('SELECT FirstName FROM Customer LIMIT ²', "Unexpected character '²'"),  # lexer
+            ('SELECT FirstName FROM Customer ORDER BY COUNT(*)', 'needs a GROUP BY'),  # checker
+        ]
+        for wrong, reason in cases:
+            with self.subTest(sql=wrong):
+                llm = FakeLLM([wrong, SQL])
+                run = Mock(return_value=(['FirstName'], []))
+                ask(QUESTION, llm, SCHEMA, run, attempts=2)
+                self.assertIn(reason, llm.calls[1][0])
+                run.assert_called_once_with(SQL)
+
+    def test_the_last_refusal_is_raised_and_each_candidate_is_shown(self):
+        llm = FakeLLM(['SELECT Name FROM Tracks', 'SELECT FROM Customer', 'SELECT Age FROM Customer'])
+        shown = []
+        with self.assertRaisesRegex(CheckError, "Unknown column 'Age'"):
+            ask(QUESTION, llm, SCHEMA, Mock(), attempts=3, on_sql=shown.append)
+        self.assertEqual(shown, ['SELECT Name FROM Tracks', 'SELECT FROM Customer', 'SELECT Age FROM Customer'])
+        # Each repair starts from the original question, not from the previous repair.
+        self.assertEqual(llm.calls[2][0].count(QUESTION), 1)
+        self.assertNotIn('Tracks', llm.calls[2][0])
+
+    def test_one_attempt_by_default_no_repair(self):
+        llm = FakeLLM(['SELECT Name FROM Tracks'])
+        with self.assertRaises(CheckError):
+            ask(QUESTION, llm, SCHEMA, Mock())
+        self.assertEqual(len(llm.calls), 1)
+
+    def test_model_failure_and_database_error_are_not_repaired(self):
+        llm = Mock()
+        llm.to_sql.side_effect = LLMError('unavailable')
+        with self.assertRaises(LLMError):
+            ask(QUESTION, llm, SCHEMA, Mock(), attempts=3)
+        self.assertEqual(llm.to_sql.call_count, 1)
+
+        llm = FakeLLM([SQL])
+        run = Mock(side_effect=sqlite3.OperationalError('database is locked'))
+        with self.assertRaises(sqlite3.OperationalError):
+            ask(QUESTION, llm, SCHEMA, run, attempts=3)
+        self.assertEqual(len(llm.calls), 1)
+
+    def test_attempts_below_one_is_refused_before_calling_the_model(self):
+        llm = FakeLLM(SQL)
+        with self.assertRaises(ValueError):
+            ask(QUESTION, llm, SCHEMA, Mock(), attempts=0)
+        self.assertEqual(llm.calls, [])
+
+    def test_fake_llm_fails_when_called_more_than_its_answers(self):
+        llm = FakeLLM([SQL])
+        llm.to_sql(QUESTION, 'schema')
+        with self.assertRaises(AssertionError):
+            llm.to_sql(QUESTION, 'schema')
+
+
 class PipelineDatabaseTests(unittest.TestCase):
     def test_fake_model_with_a_real_tiny_read_only_database(self):
         with TemporaryDirectory() as directory:

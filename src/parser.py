@@ -13,6 +13,10 @@ from sql_ast import (
 )
 
 
+# SQLite stores LIMIT in a signed 64-bit integer: 2**63 gives "datatype mismatch".
+MAX_LIMIT = 2**63 - 1
+
+
 class ParserError(Exception):
     """Raised when the token sequence does not respect the SQL grammar."""
 
@@ -465,7 +469,7 @@ class Parser:
 
     def parse_limit_clause(self):
         """
-        limit_clause = "LIMIT", unsigned_integer ;
+        limit_clause = "LIMIT", unsigned_integer ;   (* at most 2**63 - 1 *)
         """
         self.expect_keyword('LIMIT')
 
@@ -473,6 +477,9 @@ class Parser:
 
         if token_type != 'NUMBER' or not value.isdigit():
             self.fail("LIMIT must be followed by a non-negative integer.")
+
+        if int(value) > MAX_LIMIT:
+            self.fail(f"LIMIT must be at most {MAX_LIMIT}, the largest integer SQLite can store.")
 
         self.advance()
 

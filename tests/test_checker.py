@@ -88,6 +88,59 @@ class CheckerTests(unittest.TestCase):
         problems = check(parse_sql('SELECT Foo, Bar FROM Album ORDER BY Foo'), SCHEMA)
         self.assertEqual(len(problems), 2)
 
+    def test_misplaced_aggregate_is_refused_with_what_to_fix(self):
+        # One row per case: the query, then the exact message (read by the model to repair).
+        cases = [
+            ('SELECT AlbumId FROM Album ORDER BY COUNT(*)',
+             'ORDER BY COUNT(*) needs a GROUP BY clause or an aggregate in SELECT. '
+             'Add GROUP BY, or sort by a column.'),
+            ('SELECT AlbumId FROM Album ORDER BY SUM(AlbumId) DESC',
+             'ORDER BY SUM(AlbumId) needs a GROUP BY clause or an aggregate in SELECT. '
+             'Add GROUP BY, or sort by a column.'),
+            ('SELECT AlbumId FROM Album HAVING COUNT(*) = 0',
+             'HAVING COUNT(*) needs a GROUP BY clause. '
+             'Add GROUP BY with the column that forms the groups, or use WHERE to filter rows.'),
+            # Accepted by SQLite >= 3.39 only: the guard asks for GROUP BY everywhere.
+            ('SELECT COUNT(*) FROM Album HAVING COUNT(*) > 0',
+             'HAVING COUNT(*) needs a GROUP BY clause. '
+             'Add GROUP BY with the column that forms the groups, or use WHERE to filter rows.'),
+            ('SELECT COUNT(*) AS n FROM Album WHERE n = 1',
+             "'n' is the alias of COUNT(*), an aggregate: it cannot be used in WHERE. "
+             'Use HAVING with the aggregate to filter groups.'),
+            ('SELECT COUNT(*) AS n FROM Album GROUP BY n',
+             "'n' is the alias of COUNT(*), an aggregate: it cannot be used in GROUP BY. "
+             'Group by a column of the table.'),
+            ('SELECT ArtistId, COUNT(*) AS n FROM Album GROUP BY ArtistId ORDER BY SUM(n)',
+             "'n' is the alias of COUNT(*): an aggregate cannot contain another one, "
+             'as in SUM(n). Use a column of the table.'),
+            ('SELECT ArtistId, COUNT(*) AS n FROM Album GROUP BY ArtistId HAVING SUM(n) > 1',
+             "'n' is the alias of COUNT(*): an aggregate cannot contain another one, "
+             'as in SUM(n). Use a column of the table.'),
+        ]
+        for sql, message in cases:
+            with self.subTest(sql=sql):
+                self.assertEqual(check(parse_sql(sql), SCHEMA), [message])
+
+    def test_well_placed_aggregates_are_accepted(self):
+        queries = [
+            'SELECT COUNT(*) FROM Album ORDER BY COUNT(*)',
+            'SELECT ArtistId FROM Album GROUP BY ArtistId ORDER BY COUNT(*) DESC',
+            'SELECT ArtistId FROM Album GROUP BY ArtistId HAVING COUNT(*) > 1',
+            'SELECT ArtistId, COUNT(*) AS n FROM Album GROUP BY ArtistId ORDER BY n DESC',
+            # A real column wins over an alias with the same name, as in SQLite.
+            'SELECT COUNT(*) AS Title FROM Album GROUP BY Title',
+            "SELECT COUNT(*) AS Title FROM Album WHERE Title = 'x'",
+            # The alias of a plain column can be used anywhere.
+            'SELECT Title AS t FROM Album GROUP BY ArtistId ORDER BY SUM(t)',
+        ]
+        for sql in queries:
+            with self.subTest(sql=sql):
+                self.assertEqual(check(parse_sql(sql), SCHEMA), [])
+
+    def test_aggregates_are_checked_only_once_names_are_valid(self):
+        problems = check(parse_sql('SELECT Wrong FROM Album ORDER BY COUNT(*)'), SCHEMA)
+        self.assertEqual(problems, ["Unknown column 'Wrong'. Album has AlbumId, Title, ArtistId."])
+
     def test_refused_query_is_never_executed(self):
         with patch('db.read_schema', return_value=SCHEMA), patch('db.open_read_only') as connect:
             with self.assertRaises(CheckError) as caught:
