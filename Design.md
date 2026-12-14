@@ -255,6 +255,8 @@ the executor" does not mean that no metadata connection was opened.
 - `pipeline.py`: depends on the LLM contract, parser and checker. It receives
   schema data and an executor, and opens no file or connection itself.
 - `db.py`: schema access and guarded SQLite execution.
+- `walk.py`: a generic depth-first iterator over the AST; the checker uses it
+  to find the columns of every clause.
 - `render.py`: AST -> SQL text, without exponent in numbers; used by the
   round-trip and differential properties.
 - `src/t2s.py`: existing entry point, now composing the client, database and
@@ -429,3 +431,151 @@ separate work.
 
 Next, test first: OR (AND binds tighter than OR), the web page (framework test
 client and FakeLLM), the 12-question benchmark (a script outside tests/).
+
+
+## Design patterns
+
+<!-- Session 9 deliverable (14 December). One entry per pattern we actually use
+     or have planned; if "Problem" cannot be filled in, the pattern is not needed. -->
+
+### Protocol + Adapter: the model (structural)
+
+- Problem: the pipeline needs SQL from a language model, but the tests must
+  run without Ollama, and the HTTP/JSON details of one server must not spread
+  through the code.
+- Participants:
+  - `LLMClient` (src/llm.py): the contract, a `Protocol` with one method.
+  - `OllamaClient` (src/ollama_client.py): the adapter; it turns a Python call
+    into a POST to `/api/generate`, builds the prompt and turns every HTTP,
+    timeout or JSON failure into an `LLMError`.
+  - `FakeLLM` (tests/fake_llm.py): a second implementation, with no I/O.
+  - `ask` (src/pipeline.py): the client; it only knows `LLMClient`.
+- Contract: `to_sql(question: str, schema: str) -> str`, may raise `LLMError`.
+  The returned text is untrusted: the caller must validate it.
+- Consequences: `pipeline.py` never imports Ollama; changing the model server
+  changes one file. Structural typing: no inheritance, so `FakeLLM` does not
+  depend on the real client. Cost: nothing checks the contract before run time
+  until mypy runs in the CI (see Decisions below).
+- Rejected alternative: an abstract base class `LLMClient(ABC)` that both
+  classes inherit from. It would add an import and an inheritance link for a
+  one-method contract; the Protocol gives the same check with mypy.
+- Tested by: tests/test_pipeline.py (every test injects a `FakeLLM`);
+  tests/test_ollama_client.py (`urlopen` patched, e.g.
+  `test_sends_non_streaming_request_and_reads_text`,
+  `test_malformed_empty_or_incomplete_responses_are_refused`);
+  tests/test_ollama_live.py (real server, opt-in).
+
+### Strategy (dependency injection): the executor (behavioural)
+
+- Problem: `ask` must execute an accepted query, but its tests must not open a
+  database, and a refused query must provably never reach execution.
+- Participants: `Executor = Callable[[str], tuple[list[str], list[tuple]]]`
+  (src/pipeline.py); `db.run_query_with_columns` in production; a `Mock` or a
+  tiny temporary database in the tests.
+- Contract: `run(sql: str) -> (column labels, rows)`.
+- Consequences: `pipeline.py` opens no file or connection; a test can assert
+  that the executor was never called. The read-only protections stay in
+  `db.py`, so they hold for every caller, not only for the pipeline.
+- Rejected alternative: `ask` importing `db` directly; every pipeline test
+  would then need Chinook.
+- Tested by: `test_refused_sql_never_reaches_executor`,
+  `test_fake_delete_does_not_open_execution_connection` (tests/test_pipeline.py).
+
+### Observer: `on_sql` and `on_refused` (behavioural)
+
+- Problem: the command (and, later, the web page) must show the generated SQL
+  even when it is refused afterwards, and each refusal before a repair, without
+  `ask` knowing who displays them or how.
+- Participants: `ask(..., on_sql=..., on_refused=...)` is the subject;
+  `show_sql` and `show_refusal` in src/t2s.py are the observers; a test can
+  pass `list.append`.
+- Contract: `on_sql(sql: str) -> None`, called once per candidate before
+  validation; `on_refused(sql: str, error: Exception) -> None`, called before
+  each new attempt.
+- Consequences: the web page will reuse `ask` unchanged, with its own
+  callbacks. Cost: one optional parameter per event; a single callback each,
+  not a list of subscribers (we have no need for more).
+- Rejected alternative: `ask` printing the SQL itself, or returning it only on
+  success; the SQL of a refused query would then be lost.
+- Tested by: `test_preview_precedes_refusal_and_uses_generated_sql`,
+  `test_the_last_refusal_is_raised_and_each_candidate_is_shown`
+  (tests/test_pipeline.py); `test_refusal_shows_sql_and_never_calls_executor`
+  (tests/test_ask_cli.py).
+
+### Iterator over the answers: the repairing FakeLLM (behavioural)
+
+- Problem: test that a model which corrects itself at the second attempt gives
+  the rows, without a real (and unreliable) model.
+- Participants: `FakeLLM([...])` returns its answers in order, one per call,
+  and fails the test if it is called once too often; `ask(..., attempts=n)`.
+- Contract: unchanged, `LLMClient.to_sql`; only the fake grew.
+- Consequences: the repair loop is deterministic to test; the Protocol did not
+  need a `retry()` method (retrying is the pipeline's decision, not the
+  model's).
+- Rejected alternative: a `slow` test with the real Ollama; the small model
+  does not reliably correct itself, so the test would be flaky.
+- Tested by: `test_model_that_corrects_itself_at_the_second_attempt_gives_the_rows`,
+  `test_fake_llm_fails_when_called_more_than_its_answers` (tests/test_pipeline.py).
+
+### Visitor: displaying and rendering the tree (behavioural)
+
+- Problem: several treatments walk the same AST (pretty display, rendering
+  back to SQL); putting them in the node classes would mix data and output.
+- Participants: the nodes in src/sql_ast.py stay plain dataclasses;
+  `_format_node` in src/cli_display.py dispatches with `match`/`case`;
+  `render` and its `render_*` functions in src/render.py, one per kind of node.
+- Contract: one function per treatment, `node -> str`, one case per node kind.
+- Consequences: adding a treatment adds one file and touches no node. Cost:
+  adding a node kind means adding a case in each visitor (two today).
+- Rejected alternative: a `to_sql()` method on each dataclass; defensible, but
+  every node would grow with every treatment. If three traversals ever share
+  the same shape, `functools.singledispatch` would align them.
+- Tested by: `test_p1_tree_to_sql_to_tree_gives_the_same_tree`
+  (tests/test_properties.py: `parse_sql(render(q)) == q`); the CLI display tests.
+
+### Iterator over the tree: `walk(node)` (behavioural)
+
+- Problem: the checker listed the columns clause by clause (JOIN, WHERE,
+  GROUP BY, HAVING). A new clause (OR, IN, a subquery) had to be added there
+  by hand; if it was forgotten, an unknown column passed the guard and only
+  SQLite refused it.
+- Participants: `walk(node) -> Iterator[object]` (src/walk.py), a depth-first
+  generator over lists and dataclass fields. `_columns_after_select`
+  (src/checker.py) walks every field of `SelectQuery` except `select_items`
+  and `order_by`, and keeps the `ColumnRef` nodes. SELECT and ORDER BY keep
+  their own rules in `check` (aliases allowed in ORDER BY).
+- Contract: `walk` yields the node itself, then each node below it, in field
+  order; it knows no node class.
+- Consequences: a new clause or node kind touches the tree, the parser and
+  the visitors, but not the checker. Cost: a generic traversal also yields
+  strings and `None`, which the consumer filters; a new clause with its own
+  alias rules must be added to `_CLAUSES_CHECKED_APART`.
+- Rejected alternative: keeping the hand-written enumeration and adding a
+  line per clause; it is exactly the line that can be forgotten.
+- Tested by: tests/test_walk.py: the old enumeration kept as an oracle gives
+  the same columns on the 12 reference queries; a clause the checker has
+  never heard of (an `Or` node built in the test) still has its unknown
+  column reported.
+
+### Patterns we decided not to use
+
+- Builder for `SelectQuery`: the nodes are dataclasses with keyword arguments
+  and defaults, which already reads like a builder. We would reconsider if
+  tests had to assemble many large queries step by step.
+- Singleton for the database: `db.py` receives a path, and the tests use a
+  temporary copy or a tiny database. A singleton would make that harder.
+  Nothing requires a single connection.
+- Abstract base classes for the model: replaced by the Protocol (see above).
+- A Protocol for the executor: a `Callable` alias is enough for one function;
+  a Protocol would be worth it only if the executor gained a second method.
+
+### Decisions (session 9, agreed by the team)
+
+- The command and its display live in src/ (`src/t2s.py`,
+  `src/cli_display.py`, commit f75c784), not in tests/: they are the program,
+  not its tests. The web page will be a second entry point next to them.
+- `walk`: now, before OR, with the comparison test written first, so that the
+  change is checked on a grammar we already know. Done (src/walk.py).
+- `mypy src tests` in the CI: yes, by 4 January. Without it, the `LLMClient` Protocol is
+  only documentation, and a fake whose method has the wrong name is caught only
+  at run time (`AttributeError`) instead of before the tests.
