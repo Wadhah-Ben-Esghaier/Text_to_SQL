@@ -4,7 +4,10 @@ Two kinds of rules: the names (tables, columns, aliases) and the place of the
 aggregates (COUNT, SUM, AVG), so that what the guard accepts SQLite executes.
 """
 
+from dataclasses import fields
+
 from sql_ast import Aggregate, ColumnRef, Comparison, SelectQuery, TableRef
+from walk import walk
 
 
 class CheckError(ValueError):
@@ -135,17 +138,19 @@ def _column_of(expression: ColumnRef | Aggregate) -> ColumnRef | None:
     return expression.column if isinstance(expression, Aggregate) else expression
 
 
-def _columns_after_select(query: SelectQuery) -> list[ColumnRef | None]:
-    """Return the columns used in JOIN, WHERE, GROUP BY and HAVING."""
-    found = []
-    if query.join is not None:
-        found += [query.join.left, query.join.right]
-    for condition in query.where or []:
-        found.append(condition.left if isinstance(condition, Comparison) else condition.column)
-    found += query.group_by or []
-    if query.having is not None:
-        found.append(query.having.aggregate.column)
-    return found
+def _columns_after_select(query: SelectQuery) -> list[ColumnRef]:
+    """Return the columns used in every clause except SELECT and ORDER BY.
+
+    Today: JOIN, WHERE, GROUP BY and HAVING. SELECT and ORDER BY have their own
+    rules in check(); every other clause, including one added later, is walked.
+    """
+    clauses = [getattr(query, field.name) for field in fields(query)
+               if field.name not in _CLAUSES_CHECKED_APART]
+    return [node for node in walk(clauses) if isinstance(node, ColumnRef)]
+
+
+# The clauses that check() handles itself, with their own rules about aliases.
+_CLAUSES_CHECKED_APART = frozenset({'select_items', 'order_by'})
 
 
 def _check_column(
