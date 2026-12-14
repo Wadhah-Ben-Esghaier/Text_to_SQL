@@ -257,7 +257,7 @@ the executor" does not mean that no metadata connection was opened.
 - `db.py`: schema access and guarded SQLite execution.
 - `render.py`: AST -> SQL text, without exponent in numbers; used by the
   round-trip and differential properties.
-- `tests/t2s.py`: existing entry point, now composing the client, database and
+- `src/t2s.py`: existing entry point, now composing the client, database and
   pipeline. `main(argv)` supports direct CLI tests while retaining script usage.
 - `tests/fake_llm.py`: implements the same `to_sql` method and records calls.
 

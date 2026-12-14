@@ -13,8 +13,8 @@ Projet TDLOG. La commande `ask` transmet une question et le schéma de Chinook �
 | [`src/checker.py`](src/checker.py) | Vérifie les tables, colonnes et alias de l'AST à partir du schéma, sans ouvrir la base. |
 | [`src/render.py`](src/render.py) | Réécrit un AST en SQL ; sert aux propriétés hypothesis (aller-retour, test différentiel). |
 | [`src/db.py`](src/db.py) | Ouvre Chinook en lecture seule, exécute les requêtes acceptées par le parser et le vérificateur, et lit le schéma (`read_schema`). |
-| [`tests/t2s.py`](tests/t2s.py) | Fournit les commandes `parse`, `run` et `ask`. |
-| [`tests/cli_display.py`](tests/cli_display.py) | Met en forme l'AST et les résultats de la démonstration. |
+| [`src/t2s.py`](src/t2s.py) | Fournit les commandes `parse`, `run` et `ask`. |
+| [`src/cli_display.py`](src/cli_display.py) | Met en forme l'AST et les résultats de la démonstration. |
 | [`data/Chinook_Sqlite.sqlite`](data/Chinook_Sqlite.sqlite) | Base d’exemple SQLite fournie avec le projet. |
 | [`tests/test_text_to_sql.py`](tests/test_text_to_sql.py) | Tests automatisés du lexer, du parser, de SQLite et de la ligne de commande. |
 | [`tests/test_grammar_extensions.py`](tests/test_grammar_extensions.py) | Les 12 requêtes de l'atelier et les tests de `JOIN`, `AVG` et `SELECT DISTINCT`. |
@@ -43,9 +43,9 @@ ollama pull qwen2.5:0.5b
 Depuis la racine du dépôt :
 
 ```sh
-python tests/t2s.py ask "How many customers are there?" --pretty
-python tests/t2s.py ask "Which customers live in France? Give first and last names." --pretty
-python tests/t2s.py ask "List the names of all genres." --model qwen2.5:0.5b --timeout 180
+python src/t2s.py ask "How many customers are there?" --pretty
+python src/t2s.py ask "Which customers live in France? Give first and last names." --pretty
+python src/t2s.py ask "List the names of all genres." --model qwen2.5:0.5b --timeout 180
 ```
 
 `ask` affiche le SQL proposé avant de le contrôler, puis les lignes ou la raison du refus.
@@ -94,10 +94,10 @@ avec Ollama et le modèle installés.
 
 ## Tester une requête avec `t2s.py`
 
-Depuis la racine du dépôt, entre dans le dossier `tests/` et passe la requête SQL entre guillemets.
+Depuis la racine du dépôt, entre dans le dossier `src/` et passe la requête SQL entre guillemets.
 
 ```sh
-cd tests
+cd src
 python t2s.py parse "SELECT FirstName FROM Customer"
 python t2s.py run "SELECT FirstName FROM Customer ORDER BY CustomerId LIMIT 3"
 ```
@@ -105,17 +105,17 @@ python t2s.py run "SELECT FirstName FROM Customer ORDER BY CustomerId LIMIT 3"
 - `parse` vérifie la syntaxe selon la grammaire du projet et affiche l'arbre syntaxique (AST). Si le parser rencontre une erreur, il indique la ligne et la colonne du jeton en cause.
 - `run` vérifie d'abord la requête avec le parser, puis ses tables et colonnes avec le vérificateur, et l'exécute sur Chinook en lecture seule si elle est acceptée. L'exemple affiche les prénoms des trois premiers clients par identifiant.
 
-Ajoute `--pretty` à la fin de la commande pour afficher un AST par clause, un tableau de résultats ou un repère sous le jeton en cause. Depuis la racine du dépôt, utilise `python tests/t2s.py` à la place de `python t2s.py`.
+Ajoute `--pretty` à la fin de la commande pour afficher un AST par clause, un tableau de résultats ou un repère sous le jeton en cause. Depuis la racine du dépôt, utilise `python src/t2s.py` à la place de `python t2s.py`.
 
 ## Lancer la démonstration
 
 Depuis la racine du dépôt, avec Python 3.10 ou supérieur. La démonstration a été vérifiée sous Python 3.12 et utilise uniquement la bibliothèque standard.
 
 ```sh
-python tests/t2s.py parse "SELECT FirstName, LastName FROM Customer LIMIT 5" --pretty
-python tests/t2s.py parse "SELECT FROM Customer" --pretty
-python tests/t2s.py run "SELECT FirstName FROM Customer WHERE Country = 'France' ORDER BY CustomerId LIMIT 3" --pretty
-python tests/t2s.py run "DELETE FROM Customer" --pretty
+python src/t2s.py parse "SELECT FirstName, LastName FROM Customer LIMIT 5" --pretty
+python src/t2s.py parse "SELECT FROM Customer" --pretty
+python src/t2s.py run "SELECT FirstName FROM Customer WHERE Country = 'France' ORDER BY CustomerId LIMIT 3" --pretty
+python src/t2s.py run "DELETE FROM Customer" --pretty
 ```
 
 | Exemple | Résultat attendu |
@@ -152,9 +152,9 @@ Le périmètre minimal du jalon couvre `SELECT … FROM …`, une comparaison fa
 Les 12 requêtes de référence sont acceptées et exécutées sur Chinook. Des tests supplémentaires couvrent `DISTINCT`, absent de ces 12 requêtes, et le refus des jointures non prises en charge, de `AVG(*)`, des sous-requêtes et des instructions multiples.
 
 ```sh
-python tests/t2s.py parse "SELECT DISTINCT Country FROM Customer" --pretty
-python tests/t2s.py run "SELECT AVG(Milliseconds) AS moyenne FROM Track" --pretty
-python tests/t2s.py run "SELECT a.Title FROM Album a JOIN Artist ar ON a.ArtistId = ar.ArtistId WHERE ar.Name = 'AC/DC'" --pretty
+python src/t2s.py parse "SELECT DISTINCT Country FROM Customer" --pretty
+python src/t2s.py run "SELECT AVG(Milliseconds) AS moyenne FROM Track" --pretty
+python src/t2s.py run "SELECT a.Title FROM Album a JOIN Artist ar ON a.ArtistId = ar.ArtistId WHERE ar.Name = 'AC/DC'" --pretty
 ```
 
 ## Jalon du 23 novembre
